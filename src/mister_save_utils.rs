@@ -106,6 +106,17 @@ pub struct QuarantinedSave {
     pub hash: u64,
 }
 
+/// A machine telling the server it holds this content of a save, sent to
+/// `/confirm_held` when it found its copy already identical to the server's
+/// and so had nothing to download or upload.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HeldCopy {
+    pub core: String,
+    pub name: String,
+    pub save_type: SaveFileType,
+    pub hash: u64,
+}
+
 /// What `/fetch_user_data` returns: the save metadata, plus the decisions
 /// made in the web interface that the requesting machine has to honor. The
 /// extra fields default to empty so a server from before they existed still
@@ -128,6 +139,12 @@ pub struct ServerState {
     /// the server's copy whatever it holds locally, then acknowledge.
     #[serde(default)]
     pub overrides: Vec<SaveRef>,
+    /// Saves another machine changed that the server has not seen the
+    /// requesting machine take. One whose copy turns out to be identical
+    /// already is reported with `/confirm_held`, since no transfer would
+    /// otherwise tell the server.
+    #[serde(default)]
+    pub unconfirmed: Vec<SaveRef>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]

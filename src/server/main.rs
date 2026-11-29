@@ -27,7 +27,7 @@ const MAX_UPLOAD_JSON_MIB: u64 = 256;
 
 use mister_save_utils::logging::{self, fmt_hash, fmt_hash_opt, fmt_index_opt};
 use mister_save_utils::{
-    DEVICE_ID_HEADER, FetchSaveRequest, QuarantinedSave, SaveFile, SaveFileType, SaveRef,
+    DEVICE_ID_HEADER, FetchSaveRequest, HeldCopy, QuarantinedSave, SaveFile, SaveFileType, SaveRef,
     ServerState, UserSaveData, file_stat, fmt_stat_opt, hash_bytes, hashes_equal, log_debug,
     log_error, log_info, log_warn, zlib_decompress,
 };
@@ -742,6 +742,7 @@ async fn fetch_user_data(
                 save_type: e.save_type,
             })
             .collect(),
+        unconfirmed: unconfirmed_for(db, user_id, &device, &user_save_data),
         saves: user_save_data,
     };
 
@@ -759,6 +760,75 @@ async fn fetch_user_data(
     );
 
     Ok(Json(state))
+}
+
+/// The saves the web page counts `device` as behind on. A machine whose copy
+/// of one is already identical reports it with `/confirm_held`.
+fn unconfirmed_for(
+    db: &Database,
+    user_id: &str,
+    device: &Option<Device>,
+    data: &UserSaveData,
+) -> Vec<SaveRef> {
+    let Some(Device(id)) = device else { return Vec::new() };
+    let Some(entry) = database::get::<DeviceEntry>(&db.devices, &format!("{}/{}", user_id, id))
+    else {
+        return Vec::new();
+    };
+    let current: Vec<&SaveFile> = data
+        .game_saves
+        .values()
+        .chain(data.save_states.values())
+        .chain(data.nv_ram.values())
+        .collect();
+
+    web::behind_saves(db, user_id, &entry, &current)
+        .into_iter()
+        .map(|save| SaveRef {
+            core: save.core.clone(),
+            name: save.name.clone(),
+            save_type: save.save_type.clone(),
+        })
+        .collect()
+}
+
+/// A machine reporting that its copy of a save is already the server's
+/// current one, found identical without a transfer. Recorded only if it still
+/// is: a save changed since the machine looked stays unconfirmed.
+#[post("/confirm_held/<user_id>", data = "<held>")]
+async fn confirm_held(
+    user_id: &str,
+    held: Json<HeldCopy>,
+    device: Device,
+    db: &State<Arc<Database>>,
+    lock: &State<WriteLock>,
+) -> Status {
+    let _guard = lock.0.lock().await;
+    let Some(current) = db.get_save_file(user_id, &held.core, &held.name) else {
+        return Status::NotFound;
+    };
+
+    if current.save_type != held.save_type || !hashes_equal(current.hash, held.hash) {
+        log_info!(
+            "{}/{}: device {} reports hash {}, but the current save is {}; not recorded",
+            held.core,
+            held.name,
+            device.0,
+            fmt_hash(held.hash),
+            fmt_hash(current.hash)
+        );
+        return Status::Conflict;
+    }
+
+    note_held(db, user_id, &held.core, &held.name, &device.0, current.hash);
+    log_info!(
+        "{}/{}: device {} already holds the current save (hash {})",
+        held.core,
+        held.name,
+        device.0,
+        fmt_hash(current.hash)
+    );
+    Status::Ok
 }
 
 /// A machine reporting that it replaced its copy with the server's, as a
@@ -879,6 +949,7 @@ fn build(figment: Figment, db: Arc<Database>) -> rocket::Rocket<rocket::Build> {
                 fetch_save,
                 fetch_user_data,
                 ack_override,
+                confirm_held,
                 health
             ],
         )
@@ -1132,6 +1203,36 @@ mod tests {
         assert_eq!(t.upload(Some("dev-b"), "b5", Some("old1"), index + 2).await, 200);
         let overview = t.overview().await;
         assert_eq!((behind(&overview, "dev-a"), behind(&overview, "dev-b")), (1, 0));
+
+        // A machine that finds its copy already identical, so never fetches
+        // it, is told the save is unconfirmed and says it has it. A claim to
+        // hold anything but the current copy is not recorded.
+        let unconfirmed = |state: ServerState| {
+            state.unconfirmed.iter().map(|s| s.key()).collect::<Vec<_>>()
+        };
+        assert_eq!(unconfirmed(t.state("dev-a").await), ["Genesis/Sonic.sav"]);
+        assert!(unconfirmed(t.state("dev-b").await).is_empty());
+        let confirm = |hash: u64| {
+            t.client
+                .post(format!("/confirm_held/{}", t.user))
+                .header(ContentType::JSON)
+                .header(Header::new(DEVICE_ID_HEADER, "dev-a"))
+                .body(
+                    serde_json::to_vec(&HeldCopy {
+                        core: "Genesis".to_string(),
+                        name: "Sonic.sav".to_string(),
+                        save_type: SaveFileType::GameSave,
+                        hash,
+                    })
+                    .unwrap(),
+                )
+                .dispatch()
+        };
+        assert_eq!(confirm(h("old1")).await.status().code, 409);
+        assert_eq!(behind(&t.overview().await, "dev-a"), 1);
+        assert_eq!(confirm(h("b5")).await.status().code, 200);
+        assert_eq!(behind(&t.overview().await, "dev-a"), 0);
+        assert!(unconfirmed(t.state("dev-a").await).is_empty());
 
         // Names that would escape the user's directory are refused.
         let escape = SaveFile {

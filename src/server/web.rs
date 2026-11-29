@@ -192,8 +192,24 @@ fn save_row(db: &Database, user_id: &str, save: &SaveFile) -> SaveRow {
 /// A copy of its own held for a decision is a conflict, not a save it is
 /// behind on.
 fn behind(db: &Database, user_id: &str, device: &DeviceEntry, saves: &[&SaveFile]) -> Vec<String> {
-    let mut names: Vec<String> = saves
+    let mut names: Vec<String> = behind_saves(db, user_id, device, saves)
+        .into_iter()
+        .map(|save| format!("{}/{}", save.core, save.name))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The saves of `saves` that `device` is behind on, as `behind` names them.
+pub(crate) fn behind_saves<'a>(
+    db: &Database,
+    user_id: &str,
+    device: &DeviceEntry,
+    saves: &[&'a SaveFile],
+) -> Vec<&'a SaveFile> {
+    saves
         .iter()
+        .copied()
         .filter(|save| {
             let key = database::save_key(user_id, &save.core, &save.name);
             let device_key =
@@ -208,10 +224,7 @@ fn behind(db: &Database, user_id: &str, device: &DeviceEntry, saves: &[&SaveFile
                 && !db.no_sync.contains_key(&key).unwrap_or(false)
                 && !db.quarantine.contains_key(&device_key).unwrap_or(false)
         })
-        .map(|save| format!("{}/{}", save.core, save.name))
-        .collect();
-    names.sort();
-    names
+        .collect()
 }
 
 async fn decompressed(path: &PathBuf) -> Option<Vec<u8>> {

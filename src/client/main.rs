@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 
 use mister_save_utils::logging::{self, fmt_hash, fmt_hash_opt, fmt_index_opt};
 use mister_save_utils::{
-    ConflictAction, DEVICE_ID_HEADER, FetchSaveRequest, SAVE_MAP_VERSION, SaveFile, SaveFileType,
+    ConflictAction, DEVICE_ID_HEADER, FetchSaveRequest, HeldCopy, SAVE_MAP_VERSION, SaveFile, SaveFileType,
     SaveRef, ServerState, UploadSaveRequest, UserSaveData, file_stat, fmt_stat_opt, hash_file,
     hashes_equal, is_hidden_path, log_debug, log_error, log_info, log_warn, read_file_to_bytes,
     zlib_decompress,
@@ -1038,6 +1038,9 @@ struct SyncContext {
     overrides: HashSet<SaveId>,
     /// Hash of each copy the server holds in quarantine for this machine.
     quarantined: HashMap<SaveId, u64>,
+    /// Saves the server has not seen this machine take the current copy of.
+    /// Those found identical here are confirmed to it.
+    unconfirmed: HashSet<SaveId>,
     server_url: String,
     user_id: String,
 }
@@ -1101,6 +1104,11 @@ async fn sync_saves(quiet: bool) -> Result<(), Box<dyn std::error::Error + Send 
                     q.hash,
                 )
             })
+            .collect(),
+        unconfirmed: server
+            .unconfirmed
+            .iter()
+            .map(|s| (s.save_type.clone(), s.key()))
             .collect(),
         server_url: SERVER_URL.lock().await.clone(),
         user_id: USER_ID.lock().await.clone(),
@@ -1372,6 +1380,41 @@ async fn ack_override(download: &DownloadTask, ctx: &SyncContext) {
     }
 }
 
+/// Tells the server this machine already holds its current copy of a save,
+/// found identical without a download, so it stops counting the machine as
+/// behind on it. If this doesn't get through, the next sync is told the save
+/// is still unconfirmed and tries again.
+async fn confirm_held(local: &SaveFile, ctx: &SyncContext) {
+    let save_key = format!("{}/{}", local.core, local.name);
+    let held = HeldCopy {
+        core: local.core.clone(),
+        name: local.name.clone(),
+        save_type: local.save_type.clone(),
+        hash: local.hash,
+    };
+
+    let result = HTTP_CLIENT
+        .post(format!("{}/confirm_held/{}", ctx.server_url, ctx.user_id))
+        .json(&held)
+        .send()
+        .await;
+
+    match result {
+        Ok(resp) if resp.status().is_success() => log_info!(
+            "{}: told the server this machine already has its copy (hash {})",
+            save_key,
+            fmt_hash(local.hash)
+        ),
+        Ok(resp) => log_warn!(
+            "{}: server did not take the confirmation of hash {}: HTTP {}",
+            save_key,
+            fmt_hash(local.hash),
+            resp.status()
+        ),
+        Err(e) => log_warn!("{}: confirmation to the server failed: {:?}", save_key, e),
+    }
+}
+
 async fn process_category(
     save_type: SaveFileType,
     local_saves: &mut HashMap<String, SaveFile>,
@@ -1536,6 +1579,10 @@ async fn process_category(
                             fmt_hash(local.hash),
                             local.modified_index
                         );
+                    }
+
+                    if ctx.unconfirmed.contains(&id) {
+                        confirm_held(&local, ctx).await;
                     }
 
                     continue; // Synced

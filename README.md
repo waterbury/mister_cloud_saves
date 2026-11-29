@@ -162,7 +162,9 @@ is:
 - **in sync**, or **3 saves behind the server**: the number of saves another
   MiSTer has changed that this one has not downloaded yet. Hover over it for
   their names. A save stays on the list while its core is running on that
-  MiSTer, since the client leaves a running core's saves alone.
+  MiSTer, since the client leaves a running core's saves alone. A MiSTer
+  whose copy is already the same as the server's, with nothing to download,
+  tells the server so at its next check, and the save drops off the list.
 
 The count starts from a MiSTer's first sync with a server of this version, and
 covers only what the server can see: a change a MiSTer has made and not yet
